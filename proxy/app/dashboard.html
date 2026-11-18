@@ -68,24 +68,33 @@
   </section>
 
   <section class="card">
-    <h2>发起写入（可在写入尚未返回期间切流）</h2>
+    <h2>发起写入（可在写入尚未返回期间切流；填业务流键则进入该键的串行队列）</h2>
     <div class="row">
       <input type="text" id="payload" placeholder='写入内容，例如 {"order":42}，留空自动生成'>
+      <input type="text" id="skey" placeholder="业务流键（可选）" style="max-width:170px" title="同键写入严格按提交顺序串行投递；留空为无键写入，维持直接投递">
       <label class="muted">慢回执延迟(秒) <input type="number" id="delay" value="8" min="0" step="0.5"></label>
       <button class="primary" id="send">投递写入</button>
     </div>
-    <p class="muted" style="margin:10px 0 0">提示：延迟设 8~15 秒后点投递，在返回前立刻点另一节点的"切换流量"，即可演练在途切流。</p>
+    <p class="muted" style="margin:10px 0 0">提示：延迟设 8~15 秒后点投递，在返回前立刻点另一节点的"切换流量"，即可演练在途切流。
+      填<b>业务流键</b>后写入立即 202 受理排队（可连续提交同键多笔），同键严格按提交顺序串行投递：
+      前一笔被原节点确认或确知未受理后才投递后一笔；前一笔超时/断线时后续保留排队并显示阻塞写入 ID，核实后自动接续。</p>
+  </section>
+
+  <section class="card" id="streamcard" style="display:none">
+    <h2>业务流队列（同键串行；队首未确认时后续保留排队，核实后自动接续）</h2>
+    <div id="streams"></div>
   </section>
 
   <section class="card">
     <h2>代理侧写入记录（含排空视角：非现役节点上未回执的写入）</h2>
     <div style="overflow:auto"><table id="writes">
-      <thead><tr><th>写入 ID</th><th>送达节点</th><th>状态</th><th>说明</th><th>时间</th><th></th></tr></thead>
+      <thead><tr><th>写入 ID</th><th>业务流</th><th>送达节点</th><th>状态</th><th>说明</th><th>时间</th><th></th></tr></thead>
       <tbody></tbody>
     </table></div>
     <p class="uncertain-note" style="margin-top:12px">
-      ⚠️ <b>TIMEOUT_UNCERTAIN</b>：写入已在后端落库但回执超时，结果不确定。
+      ⚠️ <b>TIMEOUT_UNCERTAIN</b>：写入已在后端落库但回执超时/断线，结果不确定。
       系统<b>不会</b>自动向另一节点补投；可点"向原节点查询"核实（切流后仍查原送达节点）。
+      带键写入以此状态阻塞所属流，核实成功（确认回执或确知未受理）后队列自动接续。
     </p>
   </section>
 
@@ -119,6 +128,7 @@ function fmt(ts){ return ts ? new Date(ts*1000).toLocaleTimeString('zh-CN',{hour
 function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function statusBadge(s){
   const map = {ACKED:['b-ok','已回执 ACKED'], PENDING:['b-warn','待回执 PENDING'],
+    QUEUED:['b-info','排队中 QUEUED'],
     TIMEOUT_UNCERTAIN:['b-bad','结果不确定 TIMEOUT'], FAILED:['b-bad','失败 FAILED']};
   const [cls,label] = map[s] || ['b-mut',s];
   return `<span class="badge ${cls}">${label}</span>`;
@@ -157,12 +167,19 @@ async function refreshOne(id){
 $('#send').onclick = async () => {
   const btn = $('#send'); btn.disabled = true; btn.textContent = '投递中…';
   const payload = $('#payload').value.trim() || ('auto-'+Date.now());
+  const skey = $('#skey').value.trim();
   const delay = parseFloat($('#delay').value) || 0;
   const t0 = Date.now();
   try{
+    const body = {payload};
+    if(skey) body.stream_key = skey;
     const r = await api(`/api/writes?delay=${delay}`,
-      {method:'POST', body: JSON.stringify({payload})});
-    toast(`写入 ${r.id} 已由节点 ${r.node} 回执（耗时 ${((Date.now()-t0)/1000).toFixed(1)}s）`);
+      {method:'POST', body: JSON.stringify(body)});
+    if(r.queued){
+      toast(`已受理排队 ${skey}#${r.stream_seq}（${r.id.slice(0,8)}…），按序投递；可继续提交同键写入`);
+    }else{
+      toast(`写入 ${r.id} 已由节点 ${r.node} 回执（耗时 ${((Date.now()-t0)/1000).toFixed(1)}s）`);
+    }
   }catch(e){
     const d = e.data || {};
     if(d.uncertain) toast(`⚠️ 回执超时，结果不确定（${((Date.now()-t0)/1000).toFixed(1)}s），未补投`, false);
@@ -200,14 +217,29 @@ async function refresh(){
     </div>`;
   }).join('');
 
+  const sk = Object.entries(s.streams || {});
+  $('#streamcard').style.display = sk.length ? '' : 'none';
+  $('#streams').innerHTML = sk.map(([key, v]) => {
+    const h = v.head || {};
+    const blocked = v.blocked_head;
+    return `<div class="row" style="margin-bottom:6px">
+      <span class="badge b-info" title="业务流键">${esc(key)}</span>
+      <span>队首 <code>${esc((h.id||'').slice(0,8))}…</code> ${statusBadge(h.status)}</span>
+      ${blocked ? `<span class="badge b-bad">⛔ 阻塞写入 ID：<code>${esc(blocked.slice(0,8))}…</code>（向原节点核实后自动接续）</span>` : ''}
+      ${(v.queued_ids||[]).length ? `<span class="muted">排队 ${v.queued_ids.length} 笔：${v.queued_ids.map(x=>'<code>'+esc(x.slice(0,8))+'…</code>').join(' ')}</span>` : '<span class="muted">无排队</span>'}
+    </div>`;
+  }).join('');
+
   $('#writes tbody').innerHTML = s.writes.map(w => `<tr>
     <td class="mono">${esc(w.id.slice(0,8))}…</td>
-    <td><span class="badge ${w.target_node===s.active?'b-info':'b-mut'}">${esc(w.target_node)}</span></td>
+    <td>${w.stream_key ? `<span class="badge b-info">${esc(w.stream_key)}#${w.stream_seq}</span>` : '<span class="muted">-</span>'}
+      ${w.blocked_by ? `<div class="muted" style="font-size:11px">⛔ 被 <code>${esc(w.blocked_by.slice(0,8))}…</code> 阻塞</div>` : ''}</td>
+    <td>${w.target_node ? `<span class="badge ${w.target_node===s.active?'b-info':'b-mut'}">${esc(w.target_node)}</span>` : '<span class="muted">待投递</span>'}</td>
     <td>${statusBadge(w.status)}</td>
     <td class="muted" style="max-width:380px">${esc(w.status_detail)}</td>
     <td class="muted">${fmt(w.created_at)}</td>
     <td><button onclick="refreshOne('${esc(w.id)}')">向原节点查询</button></td>
-  </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无写入</td></tr>';
+  </tr>`).join('') || '<tr><td colspan="7" class="muted">暂无写入</td></tr>';
 
   $('#events').innerHTML = s.events.map(ev => `<tr>
     <td class="muted">${fmt(ev.ts)}</td><td><span class="badge b-mut">${esc(ev.kind)}</span></td>

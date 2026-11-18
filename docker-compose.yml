@@ -39,6 +39,8 @@ services:
       WRITER_READ_TIMEOUT: "30"
       CONNECT_TIMEOUT: "3"
       PROBE_TIMEOUT: "2.5"
+      # 业务流队列阻塞（前一笔结果不确定）时的兜底重查周期；核实唤醒为即时事件。
+      STREAM_BLOCK_WAIT: "30"
     volumes:
       - proxy-data:/data
     depends_on:
